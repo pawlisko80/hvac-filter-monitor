@@ -1,0 +1,361 @@
+# Home Assistant Dashboard Configuration
+
+## Lovelace Card Example
+
+Add this to your Lovelace dashboard for a complete filter monitoring card:
+
+```yaml
+type: vertical-stack
+cards:
+  # Header Card
+  - type: markdown
+    content: |
+      ## 🌡️ HVAC Filter Monitor
+      Real-time differential pressure monitoring
+    
+  # Current Status Card
+  - type: entities
+    title: Current Status
+    show_header_toggle: false
+    entities:
+      - entity: sensor.hvac_filter_pressure_drop
+        name: Filter Pressure Drop
+        icon: mdi:gauge
+      - entity: sensor.hvac_filter_cleanliness
+        name: Filter Condition
+        icon: mdi:air-filter
+      - entity: text_sensor.hvac_filter_status
+        name: Status
+        icon: mdi:information-outline
+      - entity: binary_sensor.hvac_filter_needs_replacement
+        name: Replacement Alert
+      - type: divider
+      - entity: sensor.days_since_filter_change
+        name: Filter Age
+        icon: mdi:calendar-clock
+      - entity: sensor.days_until_filter_replacement
+        name: Estimated Days Remaining
+        icon: mdi:calendar-alert
+  
+  # Pressure History Graph
+  - type: history-graph
+    title: Pressure History (7 Days)
+    hours_to_show: 168
+    entities:
+      - entity: sensor.hvac_filter_pressure_drop
+        name: Pressure Drop
+  
+  # Gauge Visualization
+  - type: gauge
+    entity: sensor.hvac_filter_cleanliness
+    name: Filter Condition
+    min: 0
+    max: 100
+    severity:
+      green: 0
+      yellow: 50
+      red: 75
+    unit: "%"
+  
+  # Action Button
+  - type: button
+    name: Mark Filter Changed
+    icon: mdi:air-filter
+    tap_action:
+      action: call-service
+      service: button.press
+      target:
+        entity_id: button.mark_filter_changed
+  
+  # Device Info
+  - type: entities
+    title: Device Info
+    show_header_toggle: false
+    state_color: false
+    entities:
+      - entity: sensor.wifi_signal
+        name: WiFi Signal
+      - entity: binary_sensor.status
+        name: Connection Status
+      - entity: sensor.uptime
+        name: Uptime
+```
+
+## Automation Examples
+
+### Alert When Filter Needs Replacement
+
+```yaml
+automation:
+  - id: hvac_filter_replacement_alert
+    alias: "HVAC Filter Replacement Alert"
+    description: "Notify when HVAC filter needs replacement"
+    
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.hvac_filter_needs_replacement
+        to: "on"
+        for:
+          minutes: 15  # Debounce to avoid false alerts
+    
+    action:
+      # Mobile notification
+      - service: notify.mobile_app
+        data:
+          title: "🌡️ HVAC Filter Alert"
+          message: "Time to replace your HVAC filter!"
+          data:
+            priority: high
+            tag: hvac-filter
+            actions:
+              - action: "MARK_CHANGED"
+                title: "Mark as Changed"
+      
+      # Persistent notification in HA
+      - service: persistent_notification.create
+        data:
+          title: "HVAC Filter Replacement Needed"
+          message: >
+            Your HVAC filter pressure has exceeded the threshold.
+            Current: {{ states('sensor.hvac_filter_pressure_drop') }} inWC
+            
+            Replace your filter to maintain efficiency and protect your HVAC system.
+          notification_id: hvac_filter_alert
+```
+
+### Daily Status Report
+
+```yaml
+automation:
+  - id: hvac_filter_daily_report
+    alias: "HVAC Filter Daily Report"
+    description: "Daily filter status summary"
+    
+    trigger:
+      - platform: time
+        at: "08:00:00"  # 8 AM daily
+    
+    condition:
+      - condition: state
+        entity_id: binary_sensor.hvac_filter_needs_replacement
+        state: "off"  # Only send if filter is still good
+    
+    action:
+      - service: notify.mobile_app
+        data:
+          title: "HVAC Filter Status"
+          message: >
+            Filter pressure: {{ states('sensor.hvac_filter_pressure_drop') }} inWC
+            Condition: {{ states('sensor.hvac_filter_cleanliness') }}%
+            Days used: {{ states('sensor.days_since_filter_change') | int }} days
+            
+            {% if states('sensor.days_until_filter_replacement') not in ['unknown', 'unavailable'] %}
+            Estimated days remaining: {{ states('sensor.days_until_filter_replacement') | int }}
+            {% endif %}
+```
+
+### System Degradation Alert
+
+```yaml
+automation:
+  - id: hvac_system_degradation_alert
+    alias: "HVAC System Degradation Alert"
+    description: "Notify when HVAC system shows signs of degradation"
+    
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.hvac_system_degradation_detected
+        to: "on"
+    
+    action:
+      - service: notify.mobile_app
+        data:
+          title: "⚠️ HVAC System Alert"
+          message: >
+            System baseline pressure has increased significantly.
+            This may indicate:
+            - Dirty evaporator coil
+            - Ductwork restrictions
+            - Blower motor degradation
+            
+            Consider scheduling HVAC maintenance.
+          data:
+            priority: normal
+```
+
+### Auto-Reset After Filter Change
+
+```yaml
+automation:
+  - id: hvac_filter_changed_confirmation
+    alias: "HVAC Filter Changed Confirmation"
+    description: "Confirm filter replacement and reset tracking"
+    
+    trigger:
+      - platform: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "MARK_CHANGED"
+    
+    action:
+      - service: button.press
+        target:
+          entity_id: button.mark_filter_changed
+      
+      - service: notify.mobile_app
+        data:
+          title: "Filter Change Recorded"
+          message: "HVAC filter change has been logged. Tracking new filter."
+```
+
+## Statistics Card
+
+Track filter replacement frequency over time:
+
+```yaml
+type: statistics-graph
+title: Filter Replacement History
+entities:
+  - sensor.days_since_filter_change
+days_to_show: 365
+stat_types:
+  - max
+period: day
+```
+
+## Custom Button Card (requires custom:button-card)
+
+```yaml
+type: custom:button-card
+entity: binary_sensor.hvac_filter_needs_replacement
+name: HVAC Filter
+show_state: true
+state:
+  - value: "off"
+    color: green
+    icon: mdi:air-filter
+    styles:
+      card:
+        - background-color: rgba(0, 255, 0, 0.1)
+  - value: "on"
+    color: red
+    icon: mdi:air-filter-alert
+    styles:
+      card:
+        - background-color: rgba(255, 0, 0, 0.1)
+        - animation: blink 2s ease infinite
+tap_action:
+  action: more-info
+```
+
+## Mini Graph Card (requires mini-graph-card)
+
+```yaml
+type: custom:mini-graph-card
+entities:
+  - entity: sensor.hvac_filter_pressure_drop
+    name: Filter Pressure
+    color: '#3498db'
+hours_to_show: 168
+points_per_hour: 0.25
+line_width: 2
+font_size: 75
+show:
+  labels: true
+  points: false
+  legend: false
+  fill: fade
+```
+
+## Markdown Status Summary
+
+```yaml
+type: markdown
+content: |
+  ## 🌡️ HVAC Filter Summary
+  
+  **Current Pressure:** {{ states('sensor.hvac_filter_pressure_drop') }} inWC
+  **Filter Condition:** {{ states('text_sensor.hvac_filter_status') }}
+  **Cleanliness:** {{ states('sensor.hvac_filter_cleanliness') }}%
+  **Filter Age:** {{ states('sensor.days_since_filter_change') | int }} days
+  
+  {% set threshold = states('sensor.hvac_filter_cleanliness') | float %}
+  {% if threshold < 25 %}
+  ✅ **Status:** Filter is clean, no action needed
+  {% elif threshold < 50 %}
+  ⚠️ **Status:** Filter is getting dirty, monitor closely
+  {% elif threshold < 75 %}
+  ⚠️ **Status:** Filter should be replaced soon
+  {% else %}
+  🔴 **Status:** Replace filter immediately!
+  {% endif %}
+  
+  ---
+  *Last updated: {{ as_timestamp(states.sensor.hvac_filter_pressure_drop.last_updated) | timestamp_custom('%Y-%m-%d %H:%M') }}*
+```
+
+## Conditional Card (show only when filter dirty)
+
+```yaml
+type: conditional
+conditions:
+  - entity: binary_sensor.hvac_filter_needs_replacement
+    state: "on"
+card:
+  type: markdown
+  content: |
+    # ⚠️ FILTER REPLACEMENT NEEDED!
+    
+    Your HVAC filter has exceeded the pressure threshold.
+    Replace it now to maintain efficiency.
+    
+    **Current Pressure:** {{ states('sensor.hvac_filter_pressure_drop') }} inWC
+    **Threshold:** {{ state_attr('sensor.hvac_filter_pressure_drop', 'dirty_filter_threshold') }} inWC
+```
+
+---
+
+## Mobile Dashboard (Portrait Layout)
+
+For mobile devices, use a simpler vertical layout:
+
+```yaml
+type: vertical-stack
+cards:
+  - type: glance
+    title: HVAC Filter
+    entities:
+      - entity: sensor.hvac_filter_pressure_drop
+        name: Pressure
+      - entity: sensor.hvac_filter_cleanliness
+        name: Condition
+      - entity: sensor.days_since_filter_change
+        name: Age
+  
+  - type: gauge
+    entity: sensor.hvac_filter_cleanliness
+    min: 0
+    max: 100
+    severity:
+      green: 0
+      yellow: 50
+      red: 75
+  
+  - type: button
+    entity: button.mark_filter_changed
+    name: Mark Filter Changed
+    icon: mdi:air-filter
+```
+
+---
+
+## Notes
+
+- Adjust `hours_to_show` in graphs based on your filter replacement frequency
+- Customize alert thresholds in automations
+- Add additional notifications (email, SMS, etc.) as needed
+- Consider creating separate dashboards for mobile vs desktop
+
+---
+
+**Pro Tip:** Create a dedicated "HVAC" view in your dashboard to group all HVAC-related entities!

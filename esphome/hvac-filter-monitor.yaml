@@ -1,0 +1,418 @@
+# HVAC Filter Monitor - ESPHome Configuration
+# Hardware: ESP32 + ADS1115 + MPXV7002DP
+# Author: Pawel
+# Last Updated: 2026-04-13
+# Version: 2.0.0
+
+substitutions:
+  device_name: hvac-filter-monitor
+  friendly_name: "HVAC Filter Monitor"
+  
+  # WiFi Configuration
+  wifi_ssid: !secret wifi_ssid
+  wifi_password: !secret wifi_password
+  
+  # Static IP (optional - comment out for DHCP)
+  static_ip: "10.20.31.97"
+  gateway_ip: "10.20.31.1"
+  subnet_mask: "255.255.255.0"
+  
+  # Calibration Values (UPDATE AFTER INSTALLATION!)
+  # Measure with clean filter installed, HVAC running for 10 min
+  clean_filter_pressure: "0.12"      # Baseline pressure drop (inWC)
+  dirty_filter_threshold: "0.48"     # Alert threshold (typically 3-4× baseline)
+  max_filter_pressure: "1.00"        # Maximum expected pressure
+  
+  # Filter Information
+  filter_size: "18x20x1"
+  filter_type: "Filtrete 1900 MPR"
+
+# ESPHome Core Configuration
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  platform: ESP32
+  board: esp32dev
+  
+  # Boot priority: sensors before automations
+  on_boot:
+    priority: -100
+    then:
+      - logger.log: "HVAC Filter Monitor started successfully"
+
+# Enable logging
+logger:
+  level: INFO
+  logs:
+    sensor: INFO
+    i2c: WARN
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: !secret api_encryption_key
+  reboot_timeout: 15min
+
+# Enable OTA updates
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# WiFi Configuration
+wifi:
+  ssid: ${wifi_ssid}
+  password: ${wifi_password}
+  
+  # Static IP (optional)
+  manual_ip:
+    static_ip: ${static_ip}
+    gateway: ${gateway_ip}
+    subnet: ${subnet_mask}
+  
+  # Fallback hotspot when WiFi fails
+  ap:
+    ssid: "${device_name} Fallback"
+    password: !secret fallback_password
+
+# Captive portal for WiFi configuration
+captive_portal:
+
+# Web server for diagnostics
+web_server:
+  port: 80
+  auth:
+    username: !secret web_username
+    password: !secret web_password
+
+# I2C Bus Configuration
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  scan: true
+  frequency: 400kHz  # Fast mode for ADS1115
+
+# ADS1115 ADC Configuration
+ads1115:
+  - address: 0x48
+    continuous_mode: true  # Faster updates, less noise
+
+# Time component for uptime sensor
+time:
+  - platform: homeassistant
+    id: homeassistant_time
+
+# Global variables for long-term tracking
+globals:
+  # Filter change tracking
+  - id: filter_change_counter
+    type: int
+    restore_value: yes
+    initial_value: '0'
+  
+  # Baseline tracking for system degradation detection
+  - id: baseline_history
+    type: std::vector<float>
+    restore_value: yes
+  
+  - id: last_filter_change_baseline
+    type: float
+    restore_value: yes
+    initial_value: '0.0'
+  
+  # Filter runtime hours
+  - id: filter_runtime_hours
+    type: float
+    restore_value: yes
+    initial_value: '0.0'
+
+# Main Sensors
+sensor:
+  # Raw voltage from MPXV7002DP via ADS1115
+  - platform: ads1115
+    id: pressure_voltage
+    name: "${friendly_name} Voltage"
+    multiplexer: 'A0_GND'
+    gain: 4.096  # ±4.096V range (MPXV outputs 0.5-4.5V)
+    update_interval: 1s
+    accuracy_decimals: 3
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    filters:
+      # Moving average for noise reduction
+      - sliding_window_moving_average:
+          window_size: 5
+          send_every: 1
+    internal: false  # Visible in HA for diagnostics
+  
+  # Differential Pressure (primary sensor)
+  - platform: template
+    id: filter_pressure_drop
+    name: "${friendly_name} Pressure"
+    update_interval: 2s
+    accuracy_decimals: 2
+    unit_of_measurement: "inWC"
+    device_class: pressure
+    state_class: measurement
+    icon: "mdi:gauge"
+    lambda: |-
+      // MPXV7002DP transfer function
+      // Vout = Vs × (0.2 × P + 0.5)
+      // Where: Vs = 5.0V, P = pressure in kPa
+      // Solving for P: P = (Vout/Vs - 0.5) / 0.2
+      
+      float sensor_voltage = id(pressure_voltage).state;
+      float vs = 5.0;  // Supply voltage
+      
+      // Calculate pressure in kPa
+      float pressure_kpa = (sensor_voltage / vs - 0.5) / 0.2;
+      
+      // Convert kPa to inches of water column (inWC)
+      // 1 kPa = 4.01463 inWC
+      float pressure_inwc = pressure_kpa * 4.01463;
+      
+      // Clamp to valid range (0.0 to max_filter_pressure)
+      if (pressure_inwc < 0.0) pressure_inwc = 0.0;
+      if (pressure_inwc > ${max_filter_pressure}) pressure_inwc = ${max_filter_pressure};
+      
+      return pressure_inwc;
+    filters:
+      # Additional smoothing
+      - sliding_window_moving_average:
+          window_size: 3
+          send_every: 1
+      # Outlier rejection (remove spikes)
+      - quantile:
+          window_size: 5
+          send_every: 1
+          send_first_at: 3
+          quantile: .5  # Median filter
+  
+  # Filter condition percentage (0-100%)
+  - platform: template
+    id: filter_condition
+    name: "${friendly_name} Condition"
+    update_interval: 5s
+    accuracy_decimals: 0
+    unit_of_measurement: "%"
+    icon: "mdi:air-filter"
+    lambda: |-
+      float current = id(filter_pressure_drop).state;
+      float baseline = ${clean_filter_pressure};
+      float threshold = ${dirty_filter_threshold};
+      
+      // Calculate condition (100% = clean, 0% = needs change)
+      float condition = 100.0 * (1.0 - (current - baseline) / (threshold - baseline));
+      
+      // Clamp to 0-100%
+      if (condition < 0.0) condition = 0.0;
+      if (condition > 100.0) condition = 100.0;
+      
+      return condition;
+  
+  # Baseline trend (detects system degradation over time)
+  - platform: template
+    id: baseline_trend
+    name: "${friendly_name} Baseline Trend"
+    update_interval: 60s
+    accuracy_decimals: 3
+    unit_of_measurement: "inWC"
+    icon: "mdi:trending-up"
+    lambda: |-
+      if (id(baseline_history).size() < 2) {
+        return {};  // Need at least 2 data points
+      }
+      
+      // Compare current baseline to original
+      float first = id(baseline_history)[0];
+      float current = id(last_filter_change_baseline);
+      float increase = current - first;
+      
+      return increase;
+  
+  # Filter runtime tracking
+  - platform: template
+    id: filter_runtime
+    name: "${friendly_name} Runtime Hours"
+    update_interval: 300s  # Update every 5 minutes
+    accuracy_decimals: 1
+    unit_of_measurement: "h"
+    icon: "mdi:timer-outline"
+    lambda: |-
+      return id(filter_runtime_hours);
+  
+  # Estimated days until filter change
+  - platform: template
+    id: days_until_change
+    name: "${friendly_name} Days Until Change"
+    update_interval: 3600s  # Update hourly
+    accuracy_decimals: 0
+    unit_of_measurement: "days"
+    icon: "mdi:calendar-clock"
+    lambda: |-
+      float condition = id(filter_condition).state;
+      float runtime = id(filter_runtime_hours);
+      
+      if (runtime < 24.0 || condition >= 95.0) {
+        return {};  // Not enough data yet
+      }
+      
+      // Estimate based on current degradation rate
+      // Average filter lasts 90 days at 8 hours/day runtime
+      float hours_per_day = runtime / id(filter_change_counter);
+      float condition_loss_per_hour = (100.0 - condition) / runtime;
+      float hours_remaining = condition / condition_loss_per_hour;
+      float days_remaining = hours_remaining / hours_per_day;
+      
+      if (days_remaining < 0) days_remaining = 0;
+      if (days_remaining > 365) days_remaining = 365;
+      
+      return days_remaining;
+  
+  # WiFi Signal Strength
+  - platform: wifi_signal
+    name: "${friendly_name} WiFi Signal"
+    update_interval: 60s
+    accuracy_decimals: 0
+    unit_of_measurement: "dBm"
+    entity_category: diagnostic
+  
+  # Uptime
+  - platform: uptime
+    name: "${friendly_name} Uptime"
+    update_interval: 300s
+    entity_category: diagnostic
+
+# Binary Sensors
+binary_sensor:
+  # Filter needs change (main alert)
+  - platform: template
+    id: filter_needs_change
+    name: "${friendly_name} Needs Change"
+    device_class: problem
+    lambda: |-
+      return id(filter_pressure_drop).state >= ${dirty_filter_threshold};
+  
+  # System degradation alert
+  - platform: template
+    id: system_degradation
+    name: "${friendly_name} System Degradation"
+    device_class: problem
+    lambda: |-
+      if (id(baseline_history).size() < 2) {
+        return false;
+      }
+      
+      float first = id(baseline_history)[0];
+      float current = id(last_filter_change_baseline);
+      
+      // Alert if baseline increased >50% from original
+      return (current > first * 1.5);
+  
+  # Status - online/offline
+  - platform: status
+    name: "${friendly_name} Status"
+    entity_category: diagnostic
+
+# Text Sensors
+text_sensor:
+  # Filter status (Clean/Good/Fair/Dirty/Clogged)
+  - platform: template
+    id: filter_status
+    name: "${friendly_name} Status"
+    icon: "mdi:air-filter"
+    update_interval: 5s
+    lambda: |-
+      float pressure = id(filter_pressure_drop).state;
+      float baseline = ${clean_filter_pressure};
+      float threshold = ${dirty_filter_threshold};
+      
+      if (pressure < baseline * 1.5) {
+        return {"Clean"};
+      } else if (pressure < baseline * 2.5) {
+        return {"Good"};
+      } else if (pressure < baseline * 3.5) {
+        return {"Fair"};
+      } else if (pressure < threshold) {
+        return {"Dirty"};
+      } else {
+        return {"Clogged - Change Now!"};
+      }
+  
+  # Device info
+  - platform: version
+    name: "${friendly_name} ESPHome Version"
+    entity_category: diagnostic
+  
+  - platform: wifi_info
+    ip_address:
+      name: "${friendly_name} IP Address"
+      entity_category: diagnostic
+    ssid:
+      name: "${friendly_name} WiFi SSID"
+      entity_category: diagnostic
+
+# Buttons
+button:
+  # Mark filter as changed
+  - platform: template
+    name: "${friendly_name} Mark Filter Changed"
+    icon: "mdi:air-filter"
+    on_press:
+      then:
+        - lambda: |-
+            // Record current pressure as new baseline
+            float current = id(filter_pressure_drop).state;
+            id(last_filter_change_baseline) = current;
+            
+            // Add to history
+            id(baseline_history).push_back(current);
+            
+            // Reset runtime counter
+            id(filter_runtime_hours) = 0.0;
+            
+            // Increment change counter
+            id(filter_change_counter) += 1;
+            
+            ESP_LOGI("filter", "Filter marked as changed. New baseline: %.3f inWC", current);
+        - logger.log: "Filter change recorded!"
+  
+  # Reset all statistics
+  - platform: template
+    name: "${friendly_name} Reset Statistics"
+    icon: "mdi:refresh"
+    entity_category: config
+    on_press:
+      then:
+        - lambda: |-
+            id(baseline_history).clear();
+            id(last_filter_change_baseline) = 0.0;
+            id(filter_runtime_hours) = 0.0;
+            id(filter_change_counter) = 0;
+            ESP_LOGI("filter", "All statistics reset");
+        - logger.log: "Statistics reset!"
+  
+  # Restart device
+  - platform: restart
+    name: "${friendly_name} Restart"
+    entity_category: diagnostic
+
+# Switches
+switch:
+  # Enable/disable runtime tracking
+  - platform: template
+    name: "${friendly_name} Track Runtime"
+    id: track_runtime
+    icon: "mdi:timer"
+    restore_mode: RESTORE_DEFAULT_ON
+    optimistic: true
+    entity_category: config
+
+# Interval - Update filter runtime every hour
+interval:
+  - interval: 1h
+    then:
+      - lambda: |-
+          if (id(track_runtime).state) {
+            id(filter_runtime_hours) += 1.0;
+          }
